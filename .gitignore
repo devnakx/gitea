@@ -120,3 +120,6 @@ prime/
 
 # A Makefile for custom make targets
 Makefile.local
+
+# Netcatty paste images
+.netcatty-paste-images/
