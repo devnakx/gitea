@@ -14,6 +14,8 @@ import (
 	"gitea.dev/models/unit"
 	"gitea.dev/models/unittest"
 	user_model "gitea.dev/models/user"
+	"gitea.dev/modules/git"
+	repo_module "gitea.dev/modules/repository"
 	repository_service "gitea.dev/services/repository"
 
 	"github.com/stretchr/testify/assert"
@@ -235,4 +237,32 @@ func TestNotifyWatchersRespectsWatchOptions(t *testing.T) {
 	unittest.AssertExistsAndLoadBean(t, &activities_model.Action{UserID: 1, RepoID: 1, OpType: activities_model.ActionCreateIssue})
 	unittest.AssertNotExistsBean(t, &activities_model.Action{UserID: 1, RepoID: 1, OpType: activities_model.ActionApprovePullRequest})
 	unittest.AssertExistsAndLoadBean(t, &activities_model.Action{UserID: 4, RepoID: 1, OpType: activities_model.ActionApprovePullRequest})
+}
+
+func TestPushCommitsSkipsEmptyForcePush(t *testing.T) {
+	require.NoError(t, unittest.PrepareTestDatabase())
+	require.NoError(t, db.TruncateBeans(t.Context(), &activities_model.Action{}))
+
+	user2 := unittest.AssertExistsAndLoadBean(t, &user_model.User{ID: 2})
+	repo1 := unittest.AssertExistsAndLoadBean(t, &repo_model.Repository{ID: 1})
+	notifier := NewNotifier()
+
+	notifier.PushCommits(t.Context(), user2, repo1, &repo_module.PushUpdateOptions{
+		RefFullName: git.RefNameFromBranch("main"),
+		IsForcePush: true,
+	}, repo_module.NewPushCommits())
+	unittest.AssertCount(t, &activities_model.Action{}, 0)
+
+	commits := repo_module.NewPushCommits()
+	commits.Commits = []*repo_module.PushCommit{{Sha1: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Message: "new commit"}}
+	commits.Len = 1
+	notifier.PushCommits(t.Context(), user2, repo1, &repo_module.PushUpdateOptions{
+		RefFullName: git.RefNameFromBranch("main"),
+		IsForcePush: true,
+	}, commits)
+	unittest.AssertExistsAndLoadBean(t, &activities_model.Action{
+		UserID: user2.ID,
+		RepoID: repo1.ID,
+		OpType: activities_model.ActionCommitRepo,
+	})
 }

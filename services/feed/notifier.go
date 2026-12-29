@@ -315,6 +315,10 @@ func (*actionNotifier) PullReviewDismiss(ctx context.Context, doer *user_model.U
 }
 
 func (a *actionNotifier) PushCommits(ctx context.Context, pusher *user_model.User, repo *repo_model.Repository, opts *repository.PushUpdateOptions, commits *repository.PushCommits) {
+	if opts.IsForcePush && len(commits.Commits) == 0 {
+		return
+	}
+
 	data, err := json.Marshal(commits)
 	if err != nil {
 		log.Error("Marshal: %v", err)

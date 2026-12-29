@@ -505,6 +505,30 @@ func (repo *Repository) GetRefCommitID(ctx context.Context, name string) (string
 	return info.ID, nil
 }
 
+// IsCommitAncestor returns true if ancestorCommitID is an ancestor of commitID.
+// Missing commits return false without error so callers can treat GC'd commits as unreachable.
+func (repo *Repository) IsCommitAncestor(ctx context.Context, ancestorCommitID, commitID string) (bool, error) {
+	if ancestorCommitID == commitID {
+		return true, nil
+	}
+	if _, err := repo.GetRefCommitID(ctx, ancestorCommitID); IsErrNotExist(err) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	err := gitcmd.NewCommand("merge-base", "--is-ancestor").
+		AddDynamicArguments(ancestorCommitID, commitID).
+		WithRepo(repo).
+		RunWithStderr(ctx)
+	if err == nil {
+		return true, nil
+	}
+	if gitcmd.IsErrorExitCode(err, 1) {
+		return false, nil
+	}
+	return false, err
+}
+
 func (repo *Repository) getCommit(_ context.Context, id ObjectID) (*Commit, error) {
 	batch, cancel, err := repo.CatFileBatch()
 	if err != nil {

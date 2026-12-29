@@ -6,10 +6,13 @@ package doctor
 import (
 	"context"
 	"fmt"
+	"strings"
 
+	activities_model "gitea.dev/models/activities"
 	"gitea.dev/models/db"
 	repo_model "gitea.dev/models/repo"
 	"gitea.dev/models/repostats"
+	"gitea.dev/modules/container"
 	"gitea.dev/modules/git"
 	"gitea.dev/modules/log"
 
@@ -152,4 +155,106 @@ func init() {
 		Run:       checkCommitGraph,
 		Priority:  9,
 	})
+	Register(&Check{
+		Title:     "Prune force-pushed commits from activity feeds",
+		Name:      "prune-force-pushed-actions",
+		IsDefault: false,
+		Run:       pruneForcePushedActions,
+		Priority:  9,
+	})
+}
+
+func pruneForcePushedActions(ctx context.Context, logger log.Logger, autofix bool) error {
+	var totalAffected, affectedRepos int64
+	if err := iterateRepositories(ctx, func(repo *repo_model.Repository) error {
+		affected, err := pruneRepoForcePushedActions(ctx, logger, repo, autofix)
+		if err != nil {
+			return err
+		}
+		if affected > 0 {
+			totalAffected += affected
+			affectedRepos++
+		}
+		return nil
+	}); err != nil {
+		logger.Critical("Unable to pruneForcePushedActions: %v", err)
+		return err
+	}
+
+	if autofix {
+		logger.Info("Pruned %d activity entries across %d repositories.", totalAffected, affectedRepos)
+	} else {
+		logger.Info("Found %d activity entries across %d repositories to prune (run with --fix to apply).", totalAffected, affectedRepos)
+	}
+	return nil
+}
+
+func pruneRepoForcePushedActions(ctx context.Context, logger log.Logger, repo *repo_model.Repository, autofix bool) (int64, error) {
+	if repo.IsEmpty {
+		return 0, nil
+	}
+
+	refNames, err := activities_model.FindActivePushActionRefNames(ctx, repo.ID)
+	if err != nil {
+		return 0, err
+	}
+	if len(refNames) == 0 {
+		return 0, nil
+	}
+
+	branches := make(container.Set[string])
+	for _, refName := range refNames {
+		if refName == "" {
+			continue
+		}
+		ref := git.RefName(refName)
+		if strings.HasPrefix(refName, "refs/") && !ref.IsBranch() {
+			continue
+		}
+		branches.Add(strings.TrimPrefix(refName, git.BranchPrefix))
+	}
+	if len(branches) == 0 {
+		return 0, nil
+	}
+
+	gitRepo, err := git.OpenRepository(ctx, repo)
+	if err != nil {
+		logger.Warn("Unable to open repository %s: %v", repo.FullName(), err)
+		return 0, nil
+	}
+	defer gitRepo.Close()
+
+	var repoAffected int64
+	for branchName := range branches {
+		headCommitID, err := gitRepo.GetBranchCommitID(ctx, branchName)
+		if git.IsErrNotExist(err) {
+			continue // keep activity entries for deleted branches
+		}
+		if err != nil {
+			logger.Warn("Unable to get branch %s commit ID in %s: %v", branchName, repo.FullName(), err)
+			continue
+		}
+
+		checked := make(map[string]bool)
+		isOverwritten := func(sha string) bool {
+			if res, ok := checked[sha]; ok {
+				return res
+			}
+			isAncestor, err := gitRepo.IsCommitAncestor(ctx, sha, headCommitID)
+			if err != nil {
+				logger.Warn("Unable to check commit %s against %s in %s: %v", sha, headCommitID, repo.FullName(), err)
+				return false
+			}
+			checked[sha] = !isAncestor
+			return !isAncestor
+		}
+
+		affected, err := activities_model.PrunePushCommitActions(ctx, repo.ID, git.BranchPrefix+branchName, isOverwritten, !autofix)
+		if err != nil {
+			return repoAffected, err
+		}
+		repoAffected += affected
+	}
+
+	return repoAffected, nil
 }

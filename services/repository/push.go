@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	activities_model "gitea.dev/models/activities"
 	"gitea.dev/models/db"
 	repo_model "gitea.dev/models/repo"
 	user_model "gitea.dev/models/user"
@@ -279,6 +280,8 @@ func pushNewBranch(ctx context.Context, repo *repo_model.Repository, gitRepo *gi
 	return l, nil
 }
 
+const maxForcePushRevListCommits = 1000
+
 func pushUpdateBranch(ctx context.Context, repo *repo_model.Repository, gitRepo *git.Repository, pusher *user_model.User, opts *repo_module.PushUpdateOptions, newCommit *git.Commit) ([]*git.Commit, error) {
 	l, err := newCommit.CommitsBeforeUntil(ctx, gitRepo, git.RefNameFromCommit(opts.OldCommitID))
 	if err != nil {
@@ -290,6 +293,12 @@ func pushUpdateBranch(ctx context.Context, repo *repo_model.Repository, gitRepo 
 	isForcePush, err := newCommit.IsForcePush(ctx, gitRepo, opts.OldCommitID)
 	if err != nil {
 		log.Error("IsForcePush %s:%s failed: %v", repo.FullName(), branch, err)
+	}
+	opts.IsForcePush = isForcePush
+	if isForcePush {
+		if err := cleanupForcePushedActions(ctx, repo, gitRepo, opts.RefFullName.String(), opts.OldCommitID, opts.NewCommitID); err != nil {
+			log.Error("cleanupForcePushedActions %s:%s failed: %v", repo.FullName(), branch, err)
+		}
 	}
 
 	// only update branch can trigger pull request task because the pull request hasn't been created yet when creating a branch
@@ -303,6 +312,44 @@ func pushUpdateBranch(ctx context.Context, repo *repo_model.Repository, gitRepo 
 		NewCommitID: opts.NewCommitID,
 	})
 	return l, nil
+}
+
+func cleanupForcePushedActions(ctx context.Context, repo *repo_model.Repository, gitRepo *git.Repository, refName, oldCommitID, newCommitID string) error {
+	overwrittenIDs, err := git.GetCommitIDsBetweenReverse(ctx, repo, newCommitID, oldCommitID, "", maxForcePushRevListCommits)
+	if err != nil {
+		return fmt.Errorf("cleanupForcePushedActions: %w", err)
+	}
+	if len(overwrittenIDs) == 0 {
+		return nil
+	}
+
+	overwrittenSet := container.SetOf(overwrittenIDs...)
+	hitLimit := len(overwrittenIDs) >= maxForcePushRevListCommits
+	checked := make(map[string]bool)
+
+	isOverwritten := func(sha string) bool {
+		if overwrittenSet.Contains(sha) {
+			return true
+		}
+		if !hitLimit {
+			return false
+		}
+		if res, ok := checked[sha]; ok {
+			return res
+		}
+		isAncestor, err := gitRepo.IsCommitAncestor(ctx, sha, newCommitID)
+		if err != nil {
+			log.Warn("IsCommitAncestor %s %s..%s failed: %v", repo.FullName(), sha, newCommitID, err)
+			return false
+		}
+		checked[sha] = !isAncestor
+		return !isAncestor
+	}
+
+	if _, err := activities_model.PrunePushCommitActions(ctx, repo.ID, refName, isOverwritten, false); err != nil {
+		return fmt.Errorf("cleanupForcePushedActions: %w", err)
+	}
+	return nil
 }
 
 func pushDeleteBranch(ctx context.Context, repo *repo_model.Repository, pusher *user_model.User, opts *repo_module.PushUpdateOptions) {

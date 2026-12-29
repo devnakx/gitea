@@ -14,10 +14,13 @@ import (
 	repo_model "gitea.dev/models/repo"
 	"gitea.dev/models/unittest"
 	user_model "gitea.dev/models/user"
+	"gitea.dev/modules/json"
+	repo_module "gitea.dev/modules/repository"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/test"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestAction_GetRepoPath(t *testing.T) {
@@ -151,4 +154,137 @@ func TestDeleteIssueActions(t *testing.T) {
 	unittest.AssertCount(t, &activities_model.Action{}, 2)
 	assert.NoError(t, activities_model.DeleteIssueActions(t.Context(), issue.RepoID, issue.ID, issue.Index))
 	unittest.AssertCount(t, &activities_model.Action{}, 0)
+}
+
+func TestPrunePushCommitActions(t *testing.T) {
+	require.NoError(t, unittest.PrepareTestDatabase())
+	require.NoError(t, db.TruncateBeans(t.Context(), &activities_model.Action{}))
+
+	const (
+		repoID      = int64(1)
+		otherRepoID = int64(2)
+		refMain     = "refs/heads/main"
+		shaA        = "1111111111111111111111111111111111111111"
+		shaB        = "2222222222222222222222222222222222222222"
+		shaC        = "3333333333333333333333333333333333333333"
+		shaD        = "4444444444444444444444444444444444444444"
+	)
+
+	marshal := func(pc *repo_module.PushCommits) string {
+		data, err := json.Marshal(pc)
+		require.NoError(t, err)
+		return string(data)
+	}
+
+	fullOverwrittenContent := marshal(&repo_module.PushCommits{
+		Commits:    []*repo_module.PushCommit{{Sha1: shaC, Message: "overwritten C"}},
+		HeadCommit: &repo_module.PushCommit{Sha1: shaC, Message: "overwritten C"},
+		CompareURL: "owner/repo/compare/" + shaA + "..." + shaC,
+		Len:        1,
+	})
+	partialContent := marshal(&repo_module.PushCommits{
+		Commits: []*repo_module.PushCommit{
+			{Sha1: shaD, Message: "overwritten D"},
+			{Sha1: shaB, Message: "kept B"},
+			{Sha1: shaA, Message: "kept A"},
+		},
+		HeadCommit: &repo_module.PushCommit{Sha1: shaD, Message: "overwritten D"},
+		CompareURL: "owner/repo/compare/" + shaA + "..." + shaD,
+		Len:        3,
+	})
+	keptContent := marshal(&repo_module.PushCommits{
+		Commits:    []*repo_module.PushCommit{{Sha1: shaA, Message: "kept A"}},
+		HeadCommit: &repo_module.PushCommit{Sha1: shaA, Message: "kept A"},
+		Len:        1,
+	})
+
+	insert := func(userID, targetRepoID int64, refName, content string) *activities_model.Action {
+		act := &activities_model.Action{
+			UserID:    userID,
+			ActUserID: 2,
+			RepoID:    targetRepoID,
+			OpType:    activities_model.ActionCommitRepo,
+			RefName:   refName,
+			Content:   content,
+		}
+		require.NoError(t, db.Insert(t.Context(), act))
+		return act
+	}
+
+	// Watcher duplicates of a fully overwritten push.
+	fullOwner := insert(2, repoID, refMain, fullOverwrittenContent)
+	fullWatcher := insert(4, repoID, refMain, fullOverwrittenContent)
+	// Legacy short branch name containing an overwritten commit.
+	legacyShort := insert(2, repoID, "main", fullOverwrittenContent)
+	// Partial push where only the head commit is overwritten.
+	partial := insert(2, repoID, refMain, partialContent)
+	// Actions that must stay untouched.
+	kept := insert(2, repoID, refMain, keptContent)
+	createBranch := insert(2, repoID, refMain, "")
+	otherBranch := insert(2, repoID, "refs/heads/other", fullOverwrittenContent)
+	otherRepo := insert(2, otherRepoID, refMain, fullOverwrittenContent)
+
+	isOverwritten := func(sha string) bool {
+		return sha == shaC || sha == shaD
+	}
+
+	// Dry run reports exact count without mutating DB.
+	affected, err := activities_model.PrunePushCommitActions(t.Context(), repoID, refMain, isOverwritten, true)
+	require.NoError(t, err)
+	assert.EqualValues(t, 4, affected)
+	assert.False(t, unittest.AssertExistsAndLoadBean(t, &activities_model.Action{ID: fullOwner.ID}).IsDeleted)
+	assert.Equal(t, partialContent, unittest.AssertExistsAndLoadBean(t, &activities_model.Action{ID: partial.ID}).Content)
+
+	// Apply changes.
+	affected, err = activities_model.PrunePushCommitActions(t.Context(), repoID, refMain, isOverwritten, false)
+	require.NoError(t, err)
+	assert.EqualValues(t, 4, affected)
+
+	assert.True(t, unittest.AssertExistsAndLoadBean(t, &activities_model.Action{ID: fullOwner.ID}).IsDeleted)
+	assert.True(t, unittest.AssertExistsAndLoadBean(t, &activities_model.Action{ID: fullWatcher.ID}).IsDeleted)
+	assert.True(t, unittest.AssertExistsAndLoadBean(t, &activities_model.Action{ID: legacyShort.ID}).IsDeleted)
+
+	updatedPartial := unittest.AssertExistsAndLoadBean(t, &activities_model.Action{ID: partial.ID})
+	assert.False(t, updatedPartial.IsDeleted)
+	gotPartial := repo_module.NewPushCommits()
+	require.NoError(t, json.Unmarshal([]byte(updatedPartial.Content), gotPartial))
+	require.Len(t, gotPartial.Commits, 2)
+	assert.Equal(t, shaB, gotPartial.Commits[0].Sha1)
+	assert.Equal(t, shaA, gotPartial.Commits[1].Sha1)
+	assert.Equal(t, 2, gotPartial.Len)
+	require.NotNil(t, gotPartial.HeadCommit)
+	assert.Equal(t, shaB, gotPartial.HeadCommit.Sha1)
+	assert.Equal(t, "owner/repo/compare/"+shaA+"..."+shaB, gotPartial.CompareURL)
+
+	assert.False(t, unittest.AssertExistsAndLoadBean(t, &activities_model.Action{ID: kept.ID}).IsDeleted)
+	assert.False(t, unittest.AssertExistsAndLoadBean(t, &activities_model.Action{ID: createBranch.ID}).IsDeleted)
+	assert.False(t, unittest.AssertExistsAndLoadBean(t, &activities_model.Action{ID: otherBranch.ID}).IsDeleted)
+	assert.False(t, unittest.AssertExistsAndLoadBean(t, &activities_model.Action{ID: otherRepo.ID}).IsDeleted)
+
+	// Soft-deleted entries are hidden from feeds but retained when IncludeDeleted is true (heatmap).
+	user2 := unittest.AssertExistsAndLoadBean(t, &user_model.User{ID: 2})
+	visible, _, err := activities_model.GetFeeds(t.Context(), activities_model.GetFeedsOptions{
+		RequestedUser:  user2,
+		Actor:          user2,
+		IncludePrivate: true,
+	})
+	require.NoError(t, err)
+	for _, act := range visible {
+		assert.NotEqual(t, fullOwner.ID, act.ID)
+		assert.NotEqual(t, legacyShort.ID, act.ID)
+	}
+	withDeleted, _, err := activities_model.GetFeeds(t.Context(), activities_model.GetFeedsOptions{
+		RequestedUser:  user2,
+		Actor:          user2,
+		IncludePrivate: true,
+		IncludeDeleted: true,
+	})
+	require.NoError(t, err)
+	var sawDeleted bool
+	for _, act := range withDeleted {
+		if act.ID == fullOwner.ID {
+			sawDeleted = true
+		}
+	}
+	assert.True(t, sawDeleted)
 }

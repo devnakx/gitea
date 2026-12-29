@@ -21,7 +21,9 @@ import (
 	"gitea.dev/models/unit"
 	user_model "gitea.dev/models/user"
 	"gitea.dev/modules/git"
+	"gitea.dev/modules/json"
 	"gitea.dev/modules/log"
+	repo_module "gitea.dev/modules/repository"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/structs"
 	"gitea.dev/modules/timeutil"
@@ -586,6 +588,145 @@ func DeleteOldActions(ctx context.Context, olderThan time.Duration) (err error) 
 
 	_, err = db.GetEngine(ctx).Where("created_unix < ?", time.Now().Add(-olderThan).Unix()).Delete(&Action{})
 	return err
+}
+
+func pruneOverwrittenPushCommits(content string, isOverwritten func(sha string) bool) (newContent string, deleteAction, changed bool) {
+	if content == "" {
+		return "", false, false
+	}
+	push := repo_module.NewPushCommits()
+	if err := json.Unmarshal([]byte(content), push); err != nil {
+		return "", false, false
+	}
+	if len(push.Commits) == 0 {
+		if push.HeadCommit != nil && isOverwritten(push.HeadCommit.Sha1) {
+			return "", true, true
+		}
+		return "", false, false
+	}
+
+	remaining := make([]*repo_module.PushCommit, 0, len(push.Commits))
+	for _, commit := range push.Commits {
+		if !isOverwritten(commit.Sha1) {
+			remaining = append(remaining, commit)
+		}
+	}
+	removedCount := len(push.Commits) - len(remaining)
+	if removedCount > 0 && len(remaining) == 0 {
+		return "", true, true
+	}
+
+	headOverwritten := push.HeadCommit != nil && isOverwritten(push.HeadCommit.Sha1)
+	if removedCount == 0 && !headOverwritten {
+		return "", false, false
+	}
+
+	push.Commits = remaining
+	if removedCount > 0 {
+		push.Len = max(len(remaining), push.Len-removedCount)
+	}
+	if headOverwritten {
+		oldHead := push.HeadCommit.Sha1
+		push.HeadCommit = remaining[0]
+		if before, ok := strings.CutSuffix(push.CompareURL, "..."+oldHead); ok {
+			push.CompareURL = before + "..." + remaining[0].Sha1
+		}
+	}
+
+	data, err := json.Marshal(push)
+	if err != nil {
+		return "", false, false
+	}
+	return string(data), false, true
+}
+
+// PrunePushCommitActions removes overwritten commits from active push actions for a ref.
+// Actions with no remaining commits are soft-deleted so heatmaps retain historical counts.
+func PrunePushCommitActions(ctx context.Context, repoID int64, refName string, isOverwritten func(sha string) bool, dryRun bool) (int64, error) {
+	var refCond builder.Cond = builder.Eq{"ref_name": refName}
+	if shortName, ok := strings.CutPrefix(refName, git.BranchPrefix); ok {
+		refCond = builder.In("ref_name", refName, shortName)
+	}
+
+	type pruneResult struct {
+		newContent   string
+		deleteAction bool
+		changed      bool
+	}
+	memo := make(map[string]pruneResult)
+
+	var lastID, affected int64
+	for {
+		var batch []*Action
+		err := db.GetEngine(ctx).
+			Select("id, content").
+			Where(builder.Eq{"repo_id": repoID, "op_type": ActionCommitRepo, "is_deleted": false}).
+			And(refCond).
+			And("id > ?", lastID).
+			OrderBy("id ASC").
+			Limit(db.DefaultMaxInSize).
+			Find(&batch)
+		if err != nil {
+			return affected, fmt.Errorf("PrunePushCommitActions: %w", err)
+		}
+		if len(batch) == 0 {
+			break
+		}
+		lastID = batch[len(batch)-1].ID
+
+		var deleteIDs []int64
+		updates := make(map[string][]int64)
+		for _, act := range batch {
+			res, ok := memo[act.Content]
+			if !ok {
+				res.newContent, res.deleteAction, res.changed = pruneOverwrittenPushCommits(act.Content, isOverwritten)
+				memo[act.Content] = res
+			}
+			if !res.changed {
+				continue
+			}
+			affected++
+			if res.deleteAction {
+				deleteIDs = append(deleteIDs, act.ID)
+			} else {
+				updates[res.newContent] = append(updates[res.newContent], act.ID)
+			}
+		}
+
+		if !dryRun && (len(deleteIDs) > 0 || len(updates) > 0) {
+			if err := db.WithTx(ctx, func(ctx context.Context) error {
+				if len(deleteIDs) > 0 {
+					if _, err := db.GetEngine(ctx).In("id", deleteIDs).Cols("is_deleted").Update(&Action{IsDeleted: true}); err != nil {
+						return err
+					}
+				}
+				for newContent, ids := range updates {
+					if _, err := db.GetEngine(ctx).In("id", ids).Cols("content").Update(&Action{Content: newContent}); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				return affected, fmt.Errorf("PrunePushCommitActions: %w", err)
+			}
+		}
+	}
+
+	return affected, nil
+}
+
+// FindActivePushActionRefNames returns distinct ref_name values for non-deleted push actions of a repository.
+func FindActivePushActionRefNames(ctx context.Context, repoID int64) ([]string, error) {
+	var refNames []string
+	err := db.GetEngine(ctx).
+		Table("action").
+		Distinct("ref_name").
+		Where(builder.Eq{"repo_id": repoID, "op_type": ActionCommitRepo, "is_deleted": false}).
+		Find(&refNames)
+	if err != nil {
+		return nil, fmt.Errorf("FindActivePushActionRefNames: %w", err)
+	}
+	return refNames, nil
 }
 
 // DeleteIssueActions delete all actions related with issueID
